@@ -28,15 +28,20 @@ git fetch -q origin master --tags || die "无法访问 origin（网络/凭证问
 [ "$(git rev-parse HEAD)" = "$(git rev-parse origin/master)" ] || die "本地 HEAD 与 origin/master 不一致，请先提交并 push"
 git ls-remote -q github refs/heads/master > /dev/null || die "无法访问 github 远程（缺少 github remote？）"
 
+mkdir -p build
+# 版本单源：__version__ 是唯一版本源，tag 与 version.txt 必须与它对齐
+ver="$(python -c "import downloader;print(downloader.__version__)")"
+[ -n "$ver" ] || die "无法读取 downloader.__version__"
+grep -q "FileVersion', '$ver'" version.txt \
+  || die "version.txt 的 FileVersion 与 downloader.__version__ ($ver) 不一致，请先同步"
+
 TAG="${1:-}"
-if [ -z "$TAG" ]; then
-  # tag 与 downloader/__init__.py 的 __version__ 对齐（在线更新按版本号比较）
-  ver="$(python -c "import downloader;print(downloader.__version__)")"
-  [ -n "$ver" ] || die "无法读取 downloader.__version__"
+if [ -n "$TAG" ]; then
+  [ "$TAG" = "v$ver" ] || die "显式 TAG ($TAG) 必须与 downloader.__version__ 一致（期望 v$ver）"
+else
   TAG="v$ver"
   if git ls-remote --tags origin "refs/tags/$TAG" | grep -q "refs/tags/$TAG"; then
     # 已存在的 tag 指向当前 HEAD 时复用（如发版中断后重跑）；否则才算冲突
-    # （步骤 0 已 git fetch --tags，本地 tag 即远端状态）
     [ "$(git rev-parse "$TAG^{commit}")" = "$(git rev-parse HEAD)" ] \
       || die "标签 $TAG 已存在且不指向当前提交：发新版前请先更新 downloader/__init__.py 的 __version__（并同步 version.txt）"
     echo "==> 标签 $TAG 已存在且指向当前提交，复用"
@@ -47,8 +52,13 @@ TITLE="${2:-多线程下载工具 ${TAG}}"
 # ---------- 1. 打包 ----------
 echo "==> [1/4] PyInstaller 打包（约 2 分钟）"
 rm -f "$EXE" "$INSTALLER"
-python -m PyInstaller --noconfirm --clean "$SPEC" 2>&1 | tail -3 || true
-[ -f "$EXE" ] || die "打包失败（输出见上）"
+# 完整日志落盘，失败打印末尾 30 行并立即中止，不再用 || true 吞掉打包错误
+if ! python -m PyInstaller --noconfirm --clean "$SPEC" > build/pyinstaller.log 2>&1; then
+  tail -30 build/pyinstaller.log
+  die "PyInstaller 打包失败（详见 build/pyinstaller.log）"
+fi
+tail -3 build/pyinstaller.log
+[ -f "$EXE" ] || die "打包失败（输出见 build/pyinstaller.log）"
 SIZE=$(stat -c %s "$EXE")
 echo "    产物 $EXE（$SIZE 字节）"
 
@@ -66,7 +76,7 @@ for c in "/c/Program Files/Inno Setup 7/ISCC.exe" \
 done
 if [ -n "$ISCC" ]; then
   echo "==> [1b/4] Inno Setup 构建安装包"
-  VER="$(python -c "import downloader;print(downloader.__version__)")"
+  VER="$ver"
   "$ISCC" //DAppVersion="$VER" installer/DownloadsTool.iss > build/iscc.log 2>&1 \
     || { tail -20 build/iscc.log; die "安装包构建失败（详见 build/iscc.log）"; }
   [ -f "$INSTALLER" ] || die "安装包构建失败（未见 $INSTALLER）"

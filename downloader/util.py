@@ -51,16 +51,33 @@ def format_remaining(remaining_bytes: int, speed: float) -> str:
     return f"{s}秒"
 
 
-def unique_path(directory: str, filename: str) -> str:
-    """目标文件已存在且不属于本任务时，追加 (1)(2)... 避免覆盖"""
-    path = os.path.join(directory, filename)
-    if not os.path.exists(path):
-        return path
+def path_key(path: str) -> str:
+    """跨线程比较文件路径用的归一化键（Windows 不区分大小写）"""
+    return os.path.normcase(os.path.normpath(os.path.abspath(path)))
+
+
+def _path_taken(path: str) -> bool:
+    """成品文件、下载中 .parts 目录或合并临时文件任一存在都视为被占用"""
+    return (os.path.exists(path)
+            or os.path.exists(parts_dir(path))
+            or os.path.exists(path + ".merging"))
+
+
+def unique_path(directory: str, filename: str, is_taken=None) -> str:
+    """为文件挑选未被占用的目标路径，冲突时追加 (1)(2)...。
+
+    除最终成品外，还检查残留 .parts / .merging；is_taken(path) 用于叠加
+    管理器内存中其它在途任务的占用检查。
+    """
     stem, ext = os.path.splitext(filename)
-    i = 1
-    while os.path.exists(os.path.join(directory, f"{stem}({i}){ext}")):
+    i = 0
+    while True:
+        candidate = os.path.join(
+            directory, filename if i == 0 else f"{stem}({i}){ext}")
+        taken = _path_taken(candidate) or (is_taken(candidate) if is_taken else False)
+        if not taken:
+            return candidate
         i += 1
-    return os.path.join(directory, f"{stem}({i}){ext}")
 
 
 def has_enough_space(directory: str, required_bytes: int) -> bool:
@@ -97,8 +114,9 @@ class SpeedLimiter:
             self._tokens = max(rate, 0)
             self._last = time.monotonic()
 
-    def consume(self, nbytes: int):
-        while nbytes > 0:
+    def consume(self, nbytes: int | float):
+        remaining = float(nbytes)
+        while remaining > 0:
             with self._lock:
                 if self.rate <= 0:
                     return
@@ -106,10 +124,10 @@ class SpeedLimiter:
                 self._tokens = min(self.rate,
                                    self._tokens + (now - self._last) * self.rate)
                 self._last = now
-                take = min(nbytes, self._tokens)
+                take: float = min(remaining, self._tokens)
                 if take > 0:
                     self._tokens -= take
-                    nbytes -= take
+                    remaining -= take
                     continue
-                sleep_for = nbytes / self.rate
+                sleep_for = remaining / self.rate
             time.sleep(min(max(sleep_for, 0.005), 0.1))

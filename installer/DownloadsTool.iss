@@ -52,6 +52,13 @@ Name: "desktopicon"; Description: "创建桌面快捷方式(&D)"; \
 [Files]
 Source: "..\dist\多线程下载工具.exe"; DestDir: "{app}"; Flags: ignoreversion
 
+[INI]
+; 标记该副本由安装器管理：自动更新据此走 Inno 安装包覆盖安装而非原地覆盖便携 exe
+Filename: "{app}\installed.ini"; Section: "install"; Key: "managed_by_installer"; String: "1"
+
+[UninstallDelete]
+Type: files; Name: "{app}\installed.ini"
+
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"
 Name: "{group}\卸载 {#AppName}"; Filename: "{uninstallexe}"

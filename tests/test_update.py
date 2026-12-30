@@ -2,19 +2,16 @@
 import hashlib
 import os
 import sys
-import tempfile
 import threading
 import wsgiref.simple_server
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import pytest
 from PyQt5.QtWidgets import QApplication
-from downloader import update as up
 
-_TMP = tempfile.mkdtemp(prefix="dlupd_")
-from downloader import config
-config.apply_data_dir(_TMP, remember=False)
+from downloader import update as up
 
 REL = {
     "id": 1, "tag_name": "v3", "name": "多线程下载工具 v3",
@@ -175,7 +172,8 @@ def test_download_worker():
     w.download_progress.connect(lambda d, t: got.update(progress=(d, t)))
     w.download_done.connect(lambda p: got.update(path=p))
     w.download_failed.connect(lambda m: got.update(err=m))
-    w.start_download(f"http://127.0.0.1:{port}/tool.exe", "多线程下载工具.exe")
+    w.start_download(f"http://127.0.0.1:{port}/tool.exe", "多线程下载工具.exe",
+                     hashlib.sha256(DATA).hexdigest())
     for _ in range(200):
         if "path" in got or "err" in got:
             break
@@ -250,8 +248,8 @@ def test_download_cancel_and_ceiling():
     print("PASS test_download_cancel_and_ceiling")
 
 
-def test_restart_script():
-    d = tempfile.mkdtemp(prefix="dlupd_scr_")
+def test_restart_script(tmp_path):
+    d = str(tmp_path)
     new = os.path.join(d, "多线程下载工具.exe")
     target = os.path.join(d, "old", "多线程下载工具.exe")
     open(new, "wb").write(b"x")
@@ -266,6 +264,7 @@ def test_restart_script():
 def test_update_dialog_handlers():
     """更新对话框按钮逻辑：忽略此版本/不再提示 持久化，_show_update_dialog 单例"""
     from PyQt5.QtWidgets import QMessageBox
+
     from downloader.ui import MainWindow, UpdateDialog
     app = QApplication.instance() or QApplication([])
     win = MainWindow()
@@ -308,11 +307,12 @@ def test_update_dialog_handlers():
     print("PASS test_update_dialog_handlers")
 
 
-def test_apply_update_prompt_and_pending_warning():
+def test_apply_update_prompt_and_pending_warning(tmp_path):
     """补充 UI 提示：更新确认弹窗文案、遗留 .new 文件未完成升级的警告"""
     from PyQt5.QtWidgets import QMessageBox
+
     from downloader import ui as ui_mod
-    from downloader.ui import MainWindow, UpdateDialog
+    from downloader.ui import MainWindow
     app = QApplication.instance() or QApplication([])
     win = MainWindow()
     win.show()
@@ -322,30 +322,31 @@ def test_apply_update_prompt_and_pending_warning():
     captured = {}
     QMESG = QMessageBox.question
     QMessageBox.question = staticmethod(
-        lambda *a, **k: captured.update(args=a, **_kwargs(k)) or QMessageBox.Yes)
+        lambda *a, **k: captured.update(args=a) or QMessageBox.Yes)
     real_frozen = ui_mod.is_frozen_exe
     real_apply = up.apply_update
+    real_quit = win._quit
     ui_mod.is_frozen_exe = staticmethod(lambda: True)     # 模拟打包版走弹窗分支
-    up.apply_update = lambda *a, **k: None                # 不真正写脚本/退出
+    up.apply_update = lambda *a, **k: "mock-script"       # 模拟成功发起替换
+    win._quit = lambda: None                              # 不真正退出 QApplication
     try:
-        win._apply_update(os.path.join(_TMP, "new.exe"), {"ok": True})
+        win._apply_update(str(tmp_path / "new.exe"), {"ok": True})
     finally:
         QMessageBox.question = QMESG
-        ui_mod.is_frozen_exe = real_frozen                # is_frozen_exe 由 ui 导入
+        ui_mod.is_frozen_exe = real_frozen
         up.apply_update = real_apply
+        win._quit = real_quit
     text = captured.get("args", (None, None, ""))[2] or ""
     assert "后台静默" in text and "命令行窗口" in text
 
-    # 2) 无遗留 .new 文件时不弹提示
+    # 2) 无遗留 .new 文件且状态回执干净时不弹提示
     win._warn_pending_update_file()
     assert win._update_dialog is None
 
     # 3) 存在遗留 .new 文件时弹"更新未完成"警告
-    #    ui._warn_pending_update_file 用模块级 sys.executable 拼路径，
-    #    用 SimpleNamespace 把 sys.executable 指向可写临时目录，避免写系统目录
     import types
     real_ui_sys = ui_mod.sys
-    ui_mod.sys = types.SimpleNamespace(executable=os.path.join(_TMP, "app.exe"))
+    ui_mod.sys = types.SimpleNamespace(executable=str(tmp_path / "app.exe"))
     pending = os.path.abspath(ui_mod.sys.executable) + ".new"
     with open(pending, "w") as f:
         f.write("new-version-placeholder")
@@ -366,26 +367,11 @@ def test_apply_update_prompt_and_pending_warning():
             pass
     assert warned.get("shown"), "存在 .new 时应弹出“更新未完成”警告"
 
+    win._quitting = True
+    win.close()
     win.mgr.shutdown()
-    print("PASS test_apply_update_prompt_and_pending_warning")
-
-
-def _kwargs(k):
-    return k
+    app.processEvents()
 
 
 if __name__ == "__main__":
-    test_version_parsing()
-    test_is_newer()
-    test_pick_latest()
-    test_exe_asset_prefers_portable()
-    test_sha256_extraction()
-    test_github_release_upsert_sha()
-    test_fetch_update_offline()
-    test_download_worker()
-    test_download_with_sha256()
-    test_download_cancel_and_ceiling()
-    test_restart_script()
-    test_update_dialog_handlers()
-    test_apply_update_prompt_and_pending_warning()
-    print("ALL UPDATE TESTS PASSED")
+    raise SystemExit(pytest.main([__file__, "-q"]))

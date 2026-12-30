@@ -9,8 +9,10 @@
 import argparse
 import json
 import logging
+import logging.handlers
 import os
 import shutil
+import sys
 import threading
 
 logger = logging.getLogger("downloader")
@@ -35,8 +37,13 @@ STATE_FILE = os.path.join(DATA_DIR, "tasks.json")
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
 
 
-def apply_data_dir(path: str, remember: bool = True):
-    """切换数据目录；remember=True 时写指针文件，后续启动自动沿用"""
+def apply_data_dir(path: str, remember: bool = True, migrate: bool = False):
+    """切换数据目录；remember=True 时写指针文件，后续启动自动沿用。
+
+    migrate=True 且新目录尚无 tasks.json 时，把旧目录的 tasks.json/settings.json
+    **复制**到新目录——只复制不删除原文件，旧文件保留作备份，避免误删用户真实配置。
+    默认 migrate=False：测试与临时切换绝不碰源目录文件。
+    """
     global DATA_DIR, STATE_FILE, SETTINGS_FILE
     path = os.path.abspath(os.path.expanduser(path))
     os.makedirs(path, exist_ok=True)
@@ -44,26 +51,19 @@ def apply_data_dir(path: str, remember: bool = True):
     DATA_DIR = path
     STATE_FILE = os.path.join(path, "tasks.json")
     SETTINGS_FILE = os.path.join(path, "settings.json")
-    if remember and path != DEFAULT_DATA_DIR:
+    if remember and os.path.normcase(path) != os.path.normcase(DEFAULT_DATA_DIR):
         os.makedirs(DEFAULT_DATA_DIR, exist_ok=True)
         _write_json(POINTER_FILE, {"data_dir": path})
-    elif remember and path == DEFAULT_DATA_DIR and os.path.isfile(POINTER_FILE):
+    elif remember and os.path.normcase(path) == os.path.normcase(DEFAULT_DATA_DIR) \
+            and os.path.isfile(POINTER_FILE):
         os.remove(POINTER_FILE)
-    # 迁移旧位置的数据，任务列表不丢
-    if old != path and os.path.isfile(os.path.join(old, "tasks.json")) \
+    if migrate and os.path.normcase(old) != os.path.normcase(path) \
+            and os.path.isfile(os.path.join(old, "tasks.json")) \
             and not os.path.exists(STATE_FILE):
         for name in ("tasks.json", "settings.json"):
             src = os.path.join(old, name)
             if os.path.isfile(src):
                 shutil.copy2(src, os.path.join(path, name))
-        # 迁移成功后清掉旧目录的明文数据：任务列表含完整 URL 历史，
-        # 属隐私敏感内容，换目录（如从 C 盘挪到 D 盘）后不应残留在原地
-        if os.path.isfile(STATE_FILE):
-            for name in ("tasks.json", "settings.json"):
-                try:
-                    os.remove(os.path.join(old, name))
-                except OSError:
-                    pass
 
 
 def init(argv=None):
@@ -116,3 +116,57 @@ def save_settings(settings: dict):
     except OSError as e:
         # 静默吞掉会让用户以为设置已保存，重启后才发现没生效
         logger.warning("保存设置失败: %s", e)
+
+
+_LOG_HANDLER = None
+
+
+def log_file_path() -> str:
+    return os.path.join(DATA_DIR, "logs", "app.log")
+
+
+def setup_logging():
+    """配置滚动文件日志与未捕获异常钩子。
+
+    打包版 console=False 没有 stderr，此前 logger.warning/exception 全部落空；
+    日志统一写到 <数据目录>/logs/app.log（2MB × 3 个备份）。切换数据目录后
+    重复调用会把 Handler 平滑迁移到新目录，不会重复挂 Handler。
+    """
+    global _LOG_HANDLER
+    path = log_file_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    root = logging.getLogger("downloader")
+    root.setLevel(logging.INFO)
+    if _LOG_HANDLER is not None and _LOG_HANDLER.baseFilename == path:
+        return _LOG_HANDLER
+    if _LOG_HANDLER is not None:
+        root.removeHandler(_LOG_HANDLER)
+        try:
+            _LOG_HANDLER.close()
+        except Exception:
+            pass
+        _LOG_HANDLER = None
+    handler = logging.handlers.RotatingFileHandler(
+        path, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8")
+    handler.setFormatter(logging.Formatter(
+        "%(asctime)s [%(levelname)s] [%(threadName)s] %(message)s"))
+    root.addHandler(handler)
+    root.propagate = False
+    _LOG_HANDLER = handler
+
+    def _sys_hook(exc_type, exc, tb):
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc, tb)
+            return
+        logger.critical("未捕获异常导致程序异常退出", exc_info=(exc_type, exc, tb))
+
+    def _thread_hook(args):
+        if args.exc_type is SystemExit:
+            return
+        logger.error("线程 %s 抛出未捕获异常", args.thread.name if args.thread else "?",
+                     exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+
+    sys.excepthook = _sys_hook
+    threading.excepthook = _thread_hook
+    logger.info("日志初始化完成: %s", path)
+    return handler

@@ -1,23 +1,21 @@
 """分片线程测速测试：验证 thread_speeds() 能分别统计各下载线程的速度。"""
 import os
 import sys
-import tempfile
-import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from test_core import DATA, serve, wait
 
 from downloader.info import DownloadInfo, TaskStatus
 from downloader.task import DownloadTask
 from downloader.util import SpeedLimiter, format_speed
 
-from test_core import DATA, serve, wait
 
-
-def test_thread_speeds():
+def test_thread_speeds(tmp_path):
     """4 线程下载 3MB，tick 若干次后应拿到 4 条分片速度，且总和≈任务总速度"""
     srv, port = serve()
-    out = tempfile.mkdtemp(prefix="dlspd_")
+    out = str(tmp_path / "out")
     info = DownloadInfo(f"http://127.0.0.1:{port}/blob", "blob",
                         os.path.join(out, "blob"), len(DATA), 4, True)
     # 限速让下载持续足够久，能采到多个 tick
@@ -67,10 +65,10 @@ def test_thread_speeds():
     print("PASS test_thread_speeds")
 
 
-def test_thread_speeds_finished_zero():
+def test_thread_speeds_finished_zero(tmp_path):
     """下载完成后分片速度归零、finished 标记为 True"""
     srv, port = serve()
-    out = tempfile.mkdtemp(prefix="dlspd2_")
+    out = str(tmp_path / "out")
     info = DownloadInfo(f"http://127.0.0.1:{port}/blob", "blob",
                         os.path.join(out, "blob"), len(DATA), 4, True)
     task = DownloadTask(info, SpeedLimiter(0))
@@ -85,10 +83,10 @@ def test_thread_speeds_finished_zero():
     print("PASS test_thread_speeds_finished_zero")
 
 
-def test_thread_speeds_idle_when_paused():
+def test_thread_speeds_idle_when_paused(tmp_path):
     """暂停后分片速度归零"""
     srv, port = serve()
-    out = tempfile.mkdtemp(prefix="dlspd3_")
+    out = str(tmp_path / "out")
     info = DownloadInfo(f"http://127.0.0.1:{port}/blob", "blob",
                         os.path.join(out, "blob"), len(DATA), 2, True)
     task = DownloadTask(info, SpeedLimiter(400 * 1024))
@@ -104,7 +102,5 @@ def test_thread_speeds_idle_when_paused():
 
 
 if __name__ == "__main__":
-    test_thread_speeds()
-    test_thread_speeds_finished_zero()
-    test_thread_speeds_idle_when_paused()
-    print("ALL THREAD SPEED TESTS PASSED")
+    import pytest
+    raise SystemExit(pytest.main([__file__, "-q"]))

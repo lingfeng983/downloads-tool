@@ -5,8 +5,9 @@
   python github_release.py create <tag> <title_file> <body_file>
   python github_release.py check [tag]
 
-行为：tag 无对应发行版则创建，已存在则更新标题/正文；
-把 dist 下的 exe 作为资产上传（同名旧资产先删除，保证可重复执行）。
+行为：tag 无对应发行版则创建（仅 404 视为不存在），已存在则更新标题/正文；
+把 dist 下的 exe 先以 .uploading 临时名上传并核对大小，再删同名旧资产并改名上线
+（上传失败不影响线上旧资产，可安全重试）。
 GitHub 资产名仅限 ASCII，中文产物名自动转写：
   多线程下载工具.exe        -> DownloadsTool-<tag>.exe
   多线程下载工具安装包.exe  -> DownloadsTool-Setup-<tag>.exe
@@ -19,6 +20,7 @@ import hashlib
 import json
 import os
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -62,7 +64,8 @@ def token():
     return blob.decode("utf-16-le")
 
 
-def request(url, data=None, method=None, content_type=None, raw=False, extra_headers=None):
+def request(url, data=None, method=None, content_type=None, raw=False,
+            extra_headers=None, timeout=120):
     req = urllib.request.Request(url, data=data, method=method)
     req.add_header("Authorization", f"Bearer {token()}")
     req.add_header("Accept", "application/vnd.github+json")
@@ -71,7 +74,7 @@ def request(url, data=None, method=None, content_type=None, raw=False, extra_hea
         req.add_header("Content-Type", content_type)
     for k, v in (extra_headers or {}).items():
         req.add_header(k, v)
-    with urllib.request.urlopen(req) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         body = resp.read()
         if raw:
             return resp.status, dict(resp.headers), body
@@ -81,8 +84,11 @@ def request(url, data=None, method=None, content_type=None, raw=False, extra_hea
 def get_release(tag):
     try:
         return request(f"{API}/releases/tags/{tag}")
-    except urllib.error.HTTPError:
-        return None
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        # 401/403/限流/500 不能当成「不存在」去重建，直接抛出真实原因
+        raise
 
 
 def _ascii_asset_name(fname: str, tag: str) -> str:
@@ -162,18 +168,37 @@ def create(tag, title_file, body_file):
             request(f"{API}/releases/assets/{existing[junk]}", method="DELETE")
             print(f"removed junk asset {junk}")
             del existing[junk]
+    # 清理上次中断残留的 .uploading 临时资产
+    for name in [n for n in existing if n.endswith(".uploading")]:
+        request(f"{API}/releases/assets/{existing[name]}", method="DELETE")
+        print(f"removed stale partial asset {name}")
+        del existing[name]
     for path in exes:
         upload_name = _ascii_asset_name(os.path.basename(path), tag)
+        # 先传 .uploading 临时名并核对字节数，成功后再删旧资产并改名上线。
+        # 上传阶段任何失败都不会动到线上旧资产，发行版永远不会「缺包」。
+        tmp_name = upload_name + ".uploading"
+        data = open(path, "rb").read()
+        status, _headers, raw_body = request(
+            f"https://uploads.github.com/repos/{OWNER}/{REPO}/releases/{rid}/assets"
+            f"?name={urllib.parse.quote(tmp_name)}",
+            data=data, raw=True, timeout=600,
+            content_type="application/octet-stream",
+            extra_headers={"Content-Type": "application/octet-stream"})
+        info_obj = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+        if status not in (200, 201) or int(info_obj.get("size") or -1) != len(data):
+            raise RuntimeError(
+                f"上传 {upload_name} 未通过大小核验（HTTP {status}），已中止且保留线上旧资产")
         if upload_name in existing:
             request(f"{API}/releases/assets/{existing[upload_name]}", method="DELETE")
             print(f"removed old asset {upload_name}")
-        data = open(path, "rb").read()
-        status, headers, _ = request(
-            f"https://uploads.github.com/repos/{OWNER}/{REPO}/releases/{rid}/assets"
-            f"?name={urllib.parse.quote(upload_name)}",
-            data=data, raw=True,
-            content_type="application/octet-stream",
-            extra_headers={"Content-Type": "application/octet-stream"})
+            del existing[upload_name]
+        renamed = request(f"{API}/releases/assets/{info_obj['id']}",
+                          data=json.dumps({"name": upload_name}).encode("utf-8"),
+                          method="PATCH", content_type="application/json")
+        if renamed.get("name") != upload_name:
+            raise RuntimeError(f"新资产改名失败: {renamed.get('name')!r} != {upload_name!r}")
+        existing[upload_name] = info_obj["id"]
         print(f"uploaded {upload_name} ({len(data)} bytes, HTTP {status})")
 
     # 标题/正文（含最终资产名与校验值）同步到发行版

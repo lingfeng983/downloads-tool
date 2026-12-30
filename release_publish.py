@@ -3,8 +3,8 @@
 
 python release_publish.py <tag> <title_file> <body_file>
 title_file/body_file 为 UTF-8 编码的文本文件。
-行为：tag 无对应发行版则创建，已存在则更新标题/正文；
-随后把 dist 下最新的 exe 作为附件上传（同名旧附件先删除，保证可重复执行）。
+行为：tag 无对应发行版则创建（仅 404 视为不存在），已存在则更新标题/正文；
+随后把 dist 下最新的 exe 先上传并核对大小，成功后再删除同名旧附件。
 
 注意：中文必须经 UTF-8 文件或原生 Unicode 路径传递，不能走 curl/控制台参数
 （GBK 环境会把中文破坏成 U+FFFD）。
@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
@@ -36,7 +37,7 @@ def token():
         return f.read().strip()
 
 
-def request(url, params=None, data=None, content_type=None, method=None):
+def request(url, params=None, data=None, content_type=None, method=None, timeout=120):
     if params is not None:
         params = dict(params, access_token=token())
         data = urllib.parse.urlencode(params).encode("utf-8")
@@ -44,7 +45,7 @@ def request(url, params=None, data=None, content_type=None, method=None):
     req = urllib.request.Request(url, data=data, method=method)
     if content_type:
         req.add_header("Content-Type", content_type)
-    with urllib.request.urlopen(req) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         body = resp.read().decode("utf-8")
         return json.loads(body) if body else {}
 
@@ -54,20 +55,15 @@ def get_release(tag):
     try:
         d = request(url)
         return d if "id" in d else None
-    except Exception:
-        return None
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
 
 
 def upload_attachment(rid, exe):
+    """先上传并核对大小，再删旧的同名附件，避免上传失败导致发行版缺附件"""
     fname = os.path.basename(exe)
-    # 去重：先删同名旧附件，重复执行安全
-    for att in request(f"{API}/repos/{OWNER}/{REPO}/releases/{rid}/attach_files"):
-        if att.get("name") == fname:
-            request(
-                f"{API}/repos/{OWNER}/{REPO}/releases/{rid}/attach_files/{att['id']}"
-                f"?access_token={urllib.parse.quote(token())}",
-                method="DELETE")
-            print(f"removed old attachment {fname} (id={att['id']})")
     data = open(exe, "rb").read()
     bid = uuid.uuid4().hex
 
@@ -83,7 +79,16 @@ def upload_attachment(rid, exe):
                + part("file", data, fname) + f"--{bid}--\r\n".encode())
     resp = request(
         f"{API}/repos/{OWNER}/{REPO}/releases/{rid}/attach_files",
-        data=payload, content_type=f"multipart/form-data; boundary={bid}")
+        data=payload, content_type=f"multipart/form-data; boundary={bid}", timeout=600)
+    if int(resp.get("size") or -1) != len(data) or not resp.get("id"):
+        raise RuntimeError(f"附件 {fname} 上传核验失败: {resp.get('size')} != {len(data)}")
+    for att in request(f"{API}/repos/{OWNER}/{REPO}/releases/{rid}/attach_files"):
+        if att.get("name") == fname and att.get("id") != resp["id"]:
+            request(
+                f"{API}/repos/{OWNER}/{REPO}/releases/{rid}/attach_files/{att['id']}"
+                f"?access_token={urllib.parse.quote(token())}",
+                method="DELETE")
+            print(f"removed old attachment {fname} (id={att['id']})")
     print(f"uploaded {resp['name']} ({resp['size']} bytes)")
     print("download=" + resp["browser_download_url"])
 

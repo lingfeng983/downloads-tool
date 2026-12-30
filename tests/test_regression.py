@@ -6,7 +6,6 @@ import hashlib
 import os
 import re
 import sys
-import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,6 +18,17 @@ from downloader.task import Chunk, DownloadTask, split_ranges
 from downloader.util import SpeedLimiter
 
 HOLD = threading.Event()   # 卡住服务端，让客户端阻塞在 socket 读上
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _reset_hold_event():
+    """每个用例前后重置 HOLD：避免 pause 用例 set 后下一个用例根本没卡住却靠耗时蒙混过关"""
+    HOLD.clear()
+    yield
+    HOLD.set()   # 放行可能残留的服务端阻塞线程
+
 
 
 # ============ 本地服务器（可指定大小 / 卡住） ============
@@ -108,13 +118,13 @@ def md5(path):
 # 原split_ranges(5, 8) 产生 7 个 (0, -1) 退化分片，length=0 被 is_done()
 # 误判为已完成 → 既不建文件，_finalize 又去 open() → FileNotFoundError
 # 症状：5 字节文件用 8/16 线程下载直接 ERROR「合并文件失败」
-def test_small_file_many_threads():
+def test_small_file_many_threads(tmp_path):
     print("\n[缺陷1] 小文件 + 多线程不再失败")
     for size in (1, 5, 7, 100):
         data = os.urandom(size)
         srv, port = serve(data)
         for nthreads in (1, 2, 8, 16, 64):
-            out = tempfile.mkdtemp(prefix="small_")
+            out = str(tmp_path / f"small_{size}_{nthreads}")
             info = DownloadInfo(f"http://127.0.0.1:{port}/blob", "blob",
                                 os.path.join(out, "blob"), size, nthreads, True)
             task = DownloadTask(info, SpeedLimiter(0))
@@ -153,11 +163,11 @@ def test_split_ranges_never_degenerate():
 # ============ 缺陷2: pause() 阻塞 UI 29 秒 ============
 # 原因：_stop_threads逐个 join(timeout=15)，线程卡在 socket 读时只能等
 # 读超时（30s）才醒。症状：16 线程 pause() 实测阻塞 29.03s，UI 完全冻结
-def test_pause_returns_quickly_when_stalled():
+def test_pause_returns_quickly_when_stalled(tmp_path):
     print("\n[缺陷2] 服务端卡住时 pause() 仍能快速返回")
     data = os.urandom(8 * 1024 * 1024)
     srv, port = serve(data, stall=True)
-    out = tempfile.mkdtemp(prefix="stall_")
+    out = str(tmp_path / "out")
     info = DownloadInfo(f"http://127.0.0.1:{port}/blob", "blob",
                         os.path.join(out, "blob"), len(data), 8, True)
     task = DownloadTask(info, SpeedLimiter(0))
@@ -185,11 +195,11 @@ def test_pause_returns_quickly_when_stalled():
 # 原因：_stop_threads join 超时后清空 self._threads，旧线程仍在以 "ab"
 # 写同一 chunk，与新线程交错 → 文件损坏
 # 症状：4 线程任务实测泄漏出 8 个 dl-* 线程
-def test_no_thread_leak_after_pause_resume():
+def test_no_thread_leak_after_pause_resume(tmp_path):
     print("\n[缺陷3] pause/resume 不产生线程泄漏")
     data = os.urandom(8 * 1024 * 1024)
     srv, port = serve(data, stall=True)
-    out = tempfile.mkdtemp(prefix="leak_")
+    out = str(tmp_path / "out")
     info = DownloadInfo(f"http://127.0.0.1:{port}/blob", "blob",
                         os.path.join(out, "blob"), len(data), 4, True)
     task = DownloadTask(info, SpeedLimiter(0))
@@ -216,11 +226,11 @@ def test_no_thread_leak_after_pause_resume():
     srv.shutdown()
 
 
-def test_retry_after_pause_produces_valid_file():
+def test_retry_after_pause_produces_valid_file(tmp_path):
     print("\n[缺陷3b] 多次 pause/resume 后文件仍然完整")
     data = os.urandom(4 * 1024 * 1024)
     srv, port = serve(data, stall=False)
-    out = tempfile.mkdtemp(prefix="rp_")
+    out = str(tmp_path / "out")
     info = DownloadInfo(f"http://127.0.0.1:{port}/blob", "blob",
                         os.path.join(out, "blob"), len(data), 4, True)
     task = DownloadTask(info, SpeedLimiter(1500 * 1024))  # 限速，制造中途暂停
@@ -284,11 +294,11 @@ def test_sanitize_filename():
         assert not bad, f"{got!r} 仍含非法字符 {bad}"
 
 
-def test_download_with_illegal_name():
+def test_download_with_illegal_name(tmp_path):
     print("\n[缺陷4b] 非法文件名能真正完成下载")
     data = os.urandom(2048)
     srv, port = serve(data)
-    out = tempfile.mkdtemp(prefix="iname_")
+    out = str(tmp_path / "out")
     # URL 路径含非法字符，探测后应被清洗成合法名字
     from downloader.probe import build_info
     info = build_info(f"http://127.0.0.1:{port}/we:ird*na%3me.txt", out, 2)
@@ -350,11 +360,11 @@ def test_chunk_write_lock_not_shared():
 # ============ 缺陷7（P1-1）: 恢复任务未开始时分片应可预载 ============
 # 症状：重启恢复的任务在用户点"继续"前 chunks 为空，thread_speeds() 返回空、
 # 进度条恒 0%，而 downloaded() 走扫磁盘兜底返回非零——两处数据源不一致
-def test_preload_chunks_after_restore():
+def test_preload_chunks_after_restore(tmp_path):
     print("\n[缺陷7] 恢复任务预载磁盘分片，进度立即可用")
     data = os.urandom(2 * 1024 * 1024)
     srv, port = serve(data)
-    out = tempfile.mkdtemp(prefix="dlpre_")
+    out = str(tmp_path / "out")
     info = DownloadInfo(f"http://127.0.0.1:{port}/blob", "blob",
                         os.path.join(out, "blob"), len(data), 2, True)
     task = DownloadTask(info, SpeedLimiter(300 * 1024))
@@ -365,7 +375,7 @@ def test_preload_chunks_after_restore():
     disk = sum(c.done_bytes() for c in task._chunks)
     assert 0 < disk < len(data), f"应在传输中途暂停 disk={disk}"
     task._chunks = []            # 模拟"重启后新构造的 DownloadTask"
-    assert task.downloaded() == 0 or task.downloaded() > 0   # 扫磁盘兜底仍可用
+    assert task.downloaded() == disk, "未预载时应通过扫磁盘返回与分片一致的已下字节数"
 
     task.preload_chunks()        # 新增的预载入口
     assert len(task._chunks) == 2, "预载应重建 2 个分片"
@@ -385,11 +395,11 @@ def test_preload_chunks_after_restore():
 # ============ 缺陷8（P1-3）: retry 在线程未退出时应拒绝 ============
 # 症状：retry() 对 _stop_threads 超时不检查，仍然 remove_dir + start，
 # 残留线程与新城线程各写各的字节段，is_done 误判完成后合并出错位文件
-def test_retry_refuses_when_thread_alive():
+def test_retry_refuses_when_thread_alive(tmp_path):
     print("\n[缺陷8] 旧分片线程未退出时 retry 拒绝执行")
     data = os.urandom(128 * 1024)
     srv, port = serve(data, stall=True)
-    out = tempfile.mkdtemp(prefix="dlretry_")
+    out = str(tmp_path / "out")
     info = DownloadInfo(f"http://127.0.0.1:{port}/stall", "stall",
                         os.path.join(out, "stall"), len(data), 1, True)
     task = DownloadTask(info, SpeedLimiter(0))
@@ -414,9 +424,9 @@ def test_retry_refuses_when_thread_alive():
 
 # ============ 缺陷9（P2-1）: 重试等待期间 snapshot 应带 retrying 标记 ============
 # 症状：网络断连自动重试时状态仍是"下载中"但速度为 0，用户无从知晓
-def test_snapshot_retrying_flag():
+def test_snapshot_retrying_flag(tmp_path):
     print("\n[缺陷9] snapshot.retrying 随重试计数联动")
-    out = tempfile.mkdtemp(prefix="dlflag_")
+    out = str(tmp_path / "out")
     info = DownloadInfo("http://127.0.0.1:1/x", "x",
                         os.path.join(out, "x"), 1000, 1, True)
     task = DownloadTask(info, SpeedLimiter(0))
@@ -434,18 +444,4 @@ def test_snapshot_retrying_flag():
 
 
 if __name__ == "__main__":
-    HOLD.clear()
-    test_split_ranges_never_degenerate()
-    test_small_file_many_threads()
-    test_sanitize_filename()
-    test_download_with_illegal_name()
-    test_task_status_parse()
-    test_from_dict_accepts_chinese_status()
-    test_chunk_write_lock_not_shared()
-    test_pause_returns_quickly_when_stalled()
-    test_no_thread_leak_after_pause_resume()
-    test_retry_after_pause_produces_valid_file()
-    test_preload_chunks_after_restore()
-    test_retry_refuses_when_thread_alive()
-    test_snapshot_retrying_flag()
-    print("\nALL REGRESSION TESTS PASSED")
+    raise SystemExit(pytest.main([__file__, "-q"]))

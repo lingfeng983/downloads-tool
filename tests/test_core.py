@@ -9,26 +9,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from downloader.manager import DownloadManager
-from downloader.util import SpeedLimiter
-from downloader.info import DownloadInfo, TaskStatus
-from downloader.task import DownloadTask
-
 import pytest
 
+from downloader.info import DownloadInfo, TaskStatus
+from downloader.manager import DownloadManager
+from downloader.task import DownloadTask
+from downloader.util import SpeedLimiter
 
-@pytest.fixture(autouse=True)
-def _isolated_data_dir():
-    """每个测试用独立的配置目录：任务完成会 save_state，避免污染其他测试
-    （import 期的目录隔离无效——pytest 先收集全部模块再运行测试）"""
-    from downloader import config
-    config.apply_data_dir(tempfile.mkdtemp(prefix="dlcfg_"), remember=False)
-    yield
+# 数据目录隔离与清理统一由 tests/conftest.py 负责
 
 
 DATA = os.urandom(3 * 1024 * 1024)  # 3MB
 MD5 = hashlib.md5(DATA).hexdigest()
+import atexit, shutil
 _tmp = tempfile.mkdtemp(prefix="dltest_")
+atexit.register(shutil.rmtree, _tmp, True)
 with open(os.path.join(_tmp, "blob"), "wb") as f:
     f.write(DATA)
 
@@ -80,9 +75,9 @@ def wait(task, timeout=30):
     raise AssertionError("timeout, status=" + task.info.status.value)
 
 
-def test_multithread_download():
+def test_multithread_download(tmp_path):
     srv, port = serve()
-    out = tempfile.mkdtemp(prefix="dlout_")
+    out = str(tmp_path / "out")
     mgr = DownloadManager()
     mgr.start_monitor = lambda: None
     task = mgr.add_download(f"http://127.0.0.1:{port}/blob", out, thread_count=4)
@@ -97,9 +92,9 @@ def test_multithread_download():
     print("PASS test_multithread_download")
 
 
-def test_speed_and_progress():
+def test_speed_and_progress(tmp_path):
     srv, port = serve()
-    out = tempfile.mkdtemp(prefix="dlout_")
+    out = str(tmp_path / "out")
     info = DownloadInfo(f"http://127.0.0.1:{port}/blob", "blob", 
                         os.path.join(out, "blob"), len(DATA), 3, True)
     limiter = SpeedLimiter(0)
@@ -115,10 +110,10 @@ def test_speed_and_progress():
     print("PASS test_speed_and_progress")
 
 
-def test_resume():
+def test_resume(tmp_path):
     """暂停后 part 文件保留，继续可续传"""
     srv, port = serve()
-    out = tempfile.mkdtemp(prefix="dlout_")
+    out = str(tmp_path / "out")
     info = DownloadInfo(f"http://127.0.0.1:{port}/blob", "blob",
                         os.path.join(out, "blob"), len(DATA), 2, True)
     task = DownloadTask(info, SpeedLimiter(400 * 1024))  # 限速制造中途暂停
@@ -136,9 +131,9 @@ def test_resume():
     print("PASS test_resume")
 
 
-def test_single_thread_no_range():
+def test_single_thread_no_range(tmp_path):
     srv, port = serve()
-    out = tempfile.mkdtemp(prefix="dlout_")
+    out = str(tmp_path / "out")
     info = DownloadInfo(f"http://127.0.0.1:{port}/blob", "blob",
                         os.path.join(out, "blob"), len(DATA), 1, False)
     task = DownloadTask(info, SpeedLimiter(0))
@@ -174,10 +169,10 @@ def serve_lying():
     return srv, srv.server_address[1]
 
 
-def test_range_ignored_fallback_single():
+def test_range_ignored_fallback_single(tmp_path):
     """探测以为支持 Range，实际服务器忽略 Range → 应降级为单线程并得到正确文件"""
     srv, port = serve_lying()
-    out = tempfile.mkdtemp(prefix="dlout_")
+    out = str(tmp_path / "out")
     info = DownloadInfo(f"http://127.0.0.1:{port}/blob", "blob",
                         os.path.join(out, "blob"), len(DATA), 4, True)
     task = DownloadTask(info, SpeedLimiter(0))
@@ -193,9 +188,5 @@ def test_range_ignored_fallback_single():
 
 
 if __name__ == "__main__":
-    test_multithread_download()
-    test_speed_and_progress()
-    test_resume()
-    test_single_thread_no_range()
-    test_range_ignored_fallback_single()
-    print("ALL CORE TESTS PASSED")
+    # 统一走 pytest 以启用 conftest.py 的数据目录隔离，防止直跑污染真实配置
+    raise SystemExit(pytest.main([__file__, "-q"]))

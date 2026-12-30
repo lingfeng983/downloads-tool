@@ -3,6 +3,27 @@
 # 注意：DROP_PREFIXES 针对 PyQt5 5.15 的二进制命名；升级 PyQt5 大版本后
 # 产物体积异常（暴涨或运行时缺 DLL）先核对此清单。
 import os
+import re
+
+# 版本信息从 downloader.__version__ 单源生成到 build/version.txt，避免手工漏改 version.txt
+with open('downloader/__init__.py', encoding='utf-8') as _f:
+    _m = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', _f.read())
+APP_VERSION = _m.group(1) if _m else '0.0.0'
+_vparts = [int(p) if p.isdigit() else 0 for p in APP_VERSION.split('.')]
+while len(_vparts) < 4:
+    _vparts.append(0)
+_filevers = tuple(_vparts[:4])
+
+with open('version.txt', encoding='utf-8') as _f:
+    _vtpl = _f.read()
+_vtpl = re.sub(r'filevers=\([^)]*\)', f'filevers={_filevers}', _vtpl)
+_vtpl = re.sub(r'prodvers=\([^)]*\)', f'prodvers={_filevers}', _vtpl)
+_vtpl = re.sub(r"(StringStruct\('FileVersion', ')[^']*(')", rf"\g<1>{APP_VERSION}\2", _vtpl)
+_vtpl = re.sub(r"(StringStruct\('ProductVersion', ')[^']*(')", rf"\g<1>{APP_VERSION}\2", _vtpl)
+os.makedirs('build', exist_ok=True)
+BUILD_VERSION_TXT = os.path.join('build', 'version.txt')
+with open(BUILD_VERSION_TXT, 'w', encoding='utf-8') as _f:
+    _f.write(_vtpl)
 
 # Qt Widgets 应用用不到的二进制（按文件名前缀裁剪）
 DROP_PREFIXES = (
@@ -70,6 +91,6 @@ exe = EXE(
     strip=False,
     upx=False,
     icon='assets/icon.ico',
-    version='version.txt',
+    version=BUILD_VERSION_TXT,
     console=False,
 )

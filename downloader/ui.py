@@ -4,17 +4,37 @@ import sys
 import threading
 import time
 
-from PyQt5.QtCore import Qt, QTimer, pyqtSignal, pyqtSlot, QRectF
-from PyQt5.QtGui import QColor, QFont, QBrush, QIcon, QPainter, QPen
+from PyQt5.QtCore import QRectF, Qt, QTimer, pyqtSignal, pyqtSlot
+from PyQt5.QtGui import QBrush, QColor, QFont, QIcon, QPainter, QPen
 from PyQt5.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QLineEdit, QPushButton, QLabel, QComboBox, QTableWidget, QTableWidgetItem,
-    QHeaderView, QProgressBar, QFileDialog, QMessageBox, QAbstractItemView,
-    QSystemTrayIcon, QStyle, QFrame, QPlainTextEdit, QMenu, QDialog,
-    QDialogButtonBox, QToolButton
+    QAbstractItemView,
+    QApplication,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QStyle,
+    QSystemTrayIcon,
+    QTableWidget,
+    QTableWidgetItem,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
 )
 
 from . import config
+from . import update as update_mod
 from .info import TaskStatus
 from .manager import DownloadManager
 from .update import CHECK_INTERVAL, UpdateWorker, is_frozen_exe
@@ -388,19 +408,28 @@ class RowActions(QWidget):
             btn.style().polish(btn)
 
     def set_status(self, status: TaskStatus):
+        tips = ("", "")
         if status == TaskStatus.DOWNLOADING:
             sig = ("暂停", "取消", "RowPrimary", "RowDanger")
+            tips = ("暂停下载（保留已下载分片）", "取消并移除任务")
         elif status == TaskStatus.PAUSED:
             sig = ("继续", "取消", "RowPrimary", "RowDanger")
-        elif status in (TaskStatus.ERROR, TaskStatus.CANCELLED, TaskStatus.WAITING):
+            tips = ("从断点继续下载", "取消并移除任务")
+        elif status == TaskStatus.ERROR:
+            # 失败后已下载分片保留：默认给「继续」断点续传，另给「重下」从头下载
+            sig = ("继续", "重下", "RowPrimary", "RowDanger")
+            tips = ("保留已下载分片，从断点继续下载",
+                    "清空已下载分片，从头重新下载")
+        elif status in (TaskStatus.CANCELLED, TaskStatus.WAITING):
             sig = ("重试", "移除", "RowPrimary", "RowDanger")
         else:
             sig = ("打开目录", "移除", "Row", "RowDanger")
-        if sig == self._signature:
-            return
-        self._signature = sig
-        self._apply(self.primary, sig[0], sig[2])
-        self._apply(self.danger, sig[1], sig[3])
+        if sig != self._signature:
+            self._signature = sig
+            self._apply(self.primary, sig[0], sig[2])
+            self._apply(self.danger, sig[1], sig[3])
+        self.primary.setToolTip(tips[0])
+        self.danger.setToolTip(tips[1])
 
 
 class UpdateDialog(QDialog):
@@ -412,6 +441,8 @@ class UpdateDialog(QDialog):
         self.win = parent
         self.worker = None
         self.downloaded_path = ""
+        self._cancelling = False
+        self._is_installer_pkg = False
         self.setWindowTitle("发现新版本")
         self.resize(520, 430)
         lay = QVBoxLayout(self)
@@ -453,10 +484,11 @@ class UpdateDialog(QDialog):
             self.dl_btn.setEnabled(False)
             self.bar.setFormat("正在取消…")
             return
-        url = self.info.get("download_url")
+        url, fname, sha, is_inst = update_mod.select_update_package(self.info)
         if not url:
             QMessageBox.warning(self, "提示", "该发行版没有可用的 exe 附件，请打开发布页手动下载。")
             return
+        self._is_installer_pkg = is_inst
         self.worker = UpdateWorker(self.info.get("local_version") or "")
         self.worker.download_progress.connect(self._on_progress)
         self.worker.download_done.connect(self._on_done)
@@ -466,19 +498,22 @@ class UpdateDialog(QDialog):
         self.dl_btn.style().unpolish(self.dl_btn)
         self.dl_btn.style().polish(self.dl_btn)
         self._cancelling = False
+        self.bar.setRange(0, 1000)
         self.bar.setVisible(True)
         self.bar.setFormat("准备下载…")
-        self.worker.start_download(url, self.info.get("file_name") or "update.exe",
-                                   self.info.get("sha256") or "")
+        self.worker.start_download(url, fname, sha)
 
     def reject(self):
-        # 关闭对话框 = 取消后台下载，否则线程继续下载、完成后凭空弹模态框
+        # 关闭对话框 = 用户主动取消：置 _cancelling 阻止后台回抛取消信号时再弹「下载失败」模态框
+        self._cancelling = True
         if self.worker is not None:
             self.worker.cancel_download()
         super().reject()
 
     def _on_progress(self, done: int, total: int):
         if total > 0:
+            if self.bar.minimum() != 0 or self.bar.maximum() != 1000:
+                self.bar.setRange(0, 1000)   # 从「未知大小」的忙碌区间恢复
             self.bar.setValue(int(done * 1000 / total))
             self.bar.setFormat(f"{format_size(done)} / {format_size(total)}")
         else:
@@ -526,6 +561,7 @@ class UpdateDialog(QDialog):
 
 class MainWindow(QMainWindow):
     done_sig = pyqtSignal(str)
+    row_op_done = pyqtSignal(str)
 
     def __init__(self):
         super().__init__()
@@ -533,9 +569,12 @@ class MainWindow(QMainWindow):
         self.mgr.load_state()
         self.mgr.start_monitor()
         self.done_sig.connect(self._handle_done)
+        self.row_op_done.connect(self._on_row_op_done)
         self.mgr.set_on_task_done(self.done_sig.emit)
         self._row_urls: list[str] = []      # 当前表格里的 url 顺序
         self._cells: list[dict] = []        # 每行的可复用控件，避免整表重建
+        self._row_ops: set[str] = set()     # 正在后台执行暂停/取消/重试的 url（防重入）
+        self._added_urls: set[str] = set()  # 本批后台添加已成功的 url（精确清理输入框）
         self._detail: ThreadDetailDialog | None = None
         self._open_queue: dict[str, float] = {}   # 合并"完成后打开目录"的重复请求
         self._open_timer = QTimer(self, interval=700, timeout=self._flush_open)
@@ -581,14 +620,24 @@ class MainWindow(QMainWindow):
             config.DATA_DIR)
         if not d or os.path.abspath(d) == config.DATA_DIR:
             return
-        config.apply_data_dir(d)          # 写指针文件，下次启动自动沿用
-        self.mgr.load_state()             # 若新目录已有历史任务则合并显示
-        self._sync_ui_from_settings()     # 重载新目录设置并刷新控件，
-        self.mgr.update_settings()        # 避免旧目录快照覆盖新目录 settings.json
+        if QMessageBox.question(
+                self, "切换配置目录",
+                "切换将暂停当前下载任务、保存到旧目录后加载新目录的任务列表。\n"
+                "旧目录中的配置文件会保留作备份（不会删除）。\n\n确定切换吗？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        # 先保存并停下旧会话（状态写回旧目录），再切目录并整体重置会话，避免新旧任务混流
+        self.mgr.shutdown()
+        config.apply_data_dir(d, remember=True, migrate=True)
+        config.setup_logging()
+        self.mgr.reset_session()
+        self._row_urls = []               # 强制下次刷新重建表格
+        self._update_table()
+        self._sync_ui_from_settings()
         QMessageBox.information(
             self, "完成",
             f"配置文件将保存到:\n{config.DATA_DIR}\n\n"
-            "该位置已记住；启动时加 --data-dir 参数可临时覆盖。")
+            "该位置已记住；旧目录原文件已保留作备份。启动时加 --data-dir 参数可临时覆盖。")
 
     def _sync_ui_from_settings(self):
         """切换数据目录后，把新目录的设置同步到顶部控件"""
@@ -605,21 +654,27 @@ class MainWindow(QMainWindow):
     # ---------- 在线更新（GitHub 发行版） ----------
 
     def _warn_pending_update_file(self):
-        """上次更新走 .new 兜底遗留时，提示用户手动完成替换"""
+        """启动后检查更新回执文件与 .new 遗留文件，明确告知上次更新结果"""
         try:
             pending = os.path.abspath(sys.executable) + ".new"
         except Exception:
+            pending = ""
+        msgs = []
+        try:
+            fb = update_mod.read_update_feedback()
+        except Exception:
+            fb = None
+        if fb and fb[0] != "OK":
+            msgs.append(fb[1] or "上次更新未完成。")
+        if pending and os.path.isfile(pending):
+            msgs.append(
+                "上次更新时旧程序文件被占用，新版文件已另存为：\n"
+                f"{pending}\n"
+                "可关闭本程序后手动改名覆盖，或重新点击“检查更新”再次尝试。")
+        if not msgs:
             return
-        if not os.path.isfile(pending):
-            return
-        box = QMessageBox(
-            QMessageBox.Warning, "更新未完成",
-            "上次更新时旧程序文件被占用，新版文件未能自动替换。\n\n"
-            "新版程序已保存在：\n"
-            f"{pending}\n\n"
-            "请关闭本程序后，手动把该 .new 文件改名为当前程序文件名并覆盖，"
-            "或重新点击“检查更新”再次尝试下载安装。",
-            QMessageBox.Ok, self)
+        box = QMessageBox(QMessageBox.Warning, "更新未完成",
+                          "\n\n".join(msgs) + "\n", QMessageBox.Ok, self)
         box.exec_()
 
     def _auto_check_update(self):
@@ -689,20 +744,31 @@ class MainWindow(QMainWindow):
         dlg.exec_() if not self.isVisible() else dlg.show()
 
     def _apply_update(self, path: str, info: dict):
-        """下载完成：打包版写替换脚本并退出重启；其余情况打开所在目录"""
+        """下载完成：打包版写替换脚本或启动安装器并退出；其余情况打开所在目录"""
         if is_frozen_exe():
-            box = QMessageBox.question(
-                self, "更新已下载",
-                "新版本已下载完成。是否立即退出并自动更新、重启新版？\n\n"
-                "更新在后台静默进行：不会弹出命令行窗口，等待当前程序关闭后\n"
-                "自动替换文件并重启新版（通常约需几秒）。\n\n"
-                "选择“稍后”则新版程序会保存在下载目录（不会静默替换当前程序），"
-                "当前版本继续运行。",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
+            installer_mode = update_mod.is_installer_managed() \
+                or update_mod._is_installer_asset(os.path.basename(path))
+            if installer_mode:
+                text = ("新版本安装包已下载完成。是否立即启动安装程序覆盖升级？\n\n"
+                        "接下来会弹出系统权限确认与安装向导，安装程序会先关闭当前软件、\n"
+                        "替换文件并自动运行新版本。\n\n"
+                        "选择“稍后”则安装包保留在下载目录，当前版本继续运行。")
+            else:
+                text = ("新版本已下载完成。是否立即退出并自动更新、重启新版？\n\n"
+                        "更新在后台静默进行：不会弹出命令行窗口，等待当前程序关闭后\n"
+                        "自动替换文件并重启新版（通常约需几秒）。\n\n"
+                        "若程序目录无写入权限，不会删除新版文件，会自动重启旧版并在\n"
+                        "下次启动时提示新版保存位置。\n\n"
+                        "选择“稍后”则新版程序保存在下载目录，当前版本继续运行。")
+            box = QMessageBox.question(self, "更新已下载", text,
+                                       QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes)
             if box == QMessageBox.Yes:
-                from . import update as update_mod
-                update_mod.apply_update(path, info, self)
-                self._quit()
+                started = update_mod.apply_update(path, info, self)
+                if started:
+                    self._quit()
+                    return
+                QMessageBox.warning(self, "更新未启动",
+                                    "未能启动自动更新，新版文件已保留在：\n" + path)
                 return
         self._shell_open(path, must_dir=True)   # 只打开所在目录，绝不直接执行下载来的 exe
         self.status_bar.showMessage(f"新版本已保存: {path}")
@@ -933,18 +999,26 @@ class MainWindow(QMainWindow):
         self._persist_options()
         self.mgr.set_speed_limit(self.limit_combo.currentData() or 0)
         self.start_btn.setEnabled(False)
+        self._added_urls = set()
         self.status_bar.showMessage(f"正在解析 {len(urls)} 个链接…")
         threads = int(self.thread_combo.currentText())
         self._worker.add_batch(urls, save_dir, threads)
 
     @pyqtSlot(str, str)
     def _on_added(self, url, name):
+        self._added_urls.add(url)
         self.status_bar.showMessage(f"已开始下载: {name}")
 
     @pyqtSlot(int, str)
     def _on_batch_finished(self, ok_count, errors):
         self.start_btn.setEnabled(True)
-        if ok_count:
+        # 只移除本次已成功添加的 URL：失败链接、重复行与用户等待期间新输入的行全部保留
+        if self._added_urls:
+            remaining = [ln for ln in self.url_edit.toPlainText().splitlines()
+                         if ln.strip() not in self._added_urls]
+            self.url_edit.setPlainText("\n".join(remaining))
+            self._added_urls = set()
+        elif ok_count:
             self.url_edit.clear()
         if errors:
             QMessageBox.critical(self, "部分下载添加失败",
@@ -1059,26 +1133,64 @@ class MainWindow(QMainWindow):
         st_item.setToolTip(s["error"] or status.value)
 
         c["actions"].set_status(status)
+        c["actions"].setEnabled(s["url"] not in self._row_ops)
         c["name"].setForeground(
             QBrush(QColor("#1f2937" if status in (TaskStatus.DOWNLOADING, TaskStatus.PAUSED)
                          else "#64748b")))
 
-    # ---------- 行操作 ----------
+    # ---------- 行操作（后台线程执行 + 防重入，避免 join 卡死主界面） ----------
 
     def _on_row_action(self, tag: str, url: str):
+        if url in self._row_ops:
+            return
+        st = self.mgr.get(url)
+        status = st.info.status if st else None
         if tag == "primary":
-            st = self.mgr.get(url)
-            status = st.info.status if st else None
             if status == TaskStatus.DOWNLOADING:
-                self.mgr.pause(url)
-            elif status == TaskStatus.PAUSED:
-                self.mgr.resume(url)
-            elif status in (TaskStatus.ERROR, TaskStatus.CANCELLED, TaskStatus.WAITING):
-                self.mgr.retry(url)
+                self._run_row_op(url, "pause")
+            elif status in (TaskStatus.PAUSED, TaskStatus.ERROR):
+                self._run_row_op(url, "resume")
+            elif status in (TaskStatus.CANCELLED, TaskStatus.WAITING):
+                self._run_row_op(url, "retry")
             elif status == TaskStatus.COMPLETED:
                 self._open_task_dir(url)
-        else:
+        elif tag == "danger":
+            if status == TaskStatus.ERROR:
+                self._run_row_op(url, "retry")   # ERROR 行的「重下」按钮：清空重下
+            else:
+                self._cancel(url)
+        elif tag == "retry_fresh":
+            self._run_row_op(url, "retry")
+        elif tag == "remove":
             self._cancel(url)
+        self._update_table()
+
+    def _run_row_op(self, url: str, action: str):
+        """在后台线程执行阻塞的 pause/resume/retry/cancel，完成后信号回主线程刷新。"""
+        if url in self._row_ops:
+            return
+        self._row_ops.add(url)
+        self._update_table()
+
+        def run():
+            try:
+                if action == "cancel":
+                    self.mgr.cancel(url)
+                else:
+                    self.mgr._call(url, action)
+            except Exception:
+                import logging
+                logging.getLogger("downloader").exception(
+                    "行操作失败: %s %s", action, url)
+            finally:
+                self.row_op_done.emit(url)
+
+        threading.Thread(target=run, daemon=True,
+                         name=f"ui-row-{action}").start()
+
+    @pyqtSlot(str)
+    def _on_row_op_done(self, url: str):
+        self._row_ops.discard(url)
         self._update_table()
 
     def _cancel(self, url):
@@ -1087,7 +1199,7 @@ class MainWindow(QMainWindow):
                 "确定移除该任务吗？将删除其所有临时分片目录及未完成的残留文件。",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) \
                 == QMessageBox.Yes:
-            self.mgr.cancel(url)
+            self._run_row_op(url, "cancel")
         self._update_table()
 
     def _open_task_dir(self, url):
@@ -1137,6 +1249,12 @@ class MainWindow(QMainWindow):
         menu.addAction("打开所在目录",
                        lambda: self._shell_open(os.path.dirname(task.info.save_path)))
         menu.addAction("线程速度明细", lambda: self._open_thread_detail(url))
+        menu.addSeparator()
+        if task.info.status in (TaskStatus.PAUSED, TaskStatus.ERROR):
+            menu.addAction("继续下载（保留进度）", lambda: self._on_row_action("primary", url))
+        if task.info.status in (TaskStatus.ERROR, TaskStatus.PAUSED, TaskStatus.CANCELLED):
+            menu.addAction("从头重下（清空分片）", lambda: self._on_row_action("retry_fresh", url))
+        menu.addAction("移除任务", lambda: self._on_row_action("remove", url))
         menu.addSeparator()
         menu.addAction("复制完整路径",
                        lambda: QApplication.clipboard().setText(task.info.save_path))

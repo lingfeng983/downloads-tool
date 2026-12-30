@@ -9,7 +9,7 @@ from . import config
 from .info import DownloadInfo, TaskStatus
 from .probe import build_info
 from .task import DownloadTask
-from .util import SpeedLimiter
+from .util import SpeedLimiter, path_key, unique_path
 
 logger = logging.getLogger("downloader")
 
@@ -34,6 +34,7 @@ class DownloadManager:
         self._last_state_digest = None       # 上次落盘内容的摘要，用于跳过无变化的重写
         self._tasks: dict[str, DownloadTask] = {}
         self._order: list[str] = []
+        self._reserved_paths: set[str] = set()   # 正在探测中已预留的路径（归一化键）
         self.limiter = SpeedLimiter(self.settings.get("speed_limit", 0) or 0)
         self.save_dir = self.settings.get("save_dir") or config.DEFAULT_SETTINGS["save_dir"]
         self.default_thread_count = self.settings.get("thread_count", 8)
@@ -56,30 +57,66 @@ class DownloadManager:
         url = url.strip()
         if not url.startswith(("http://", "https://")):
             raise ValueError("请输入有效的 HTTP/HTTPS 链接")
-        # 先在锁内判定，再在锁外做 cancel/清理 —— cancel 内部要 join 线程，
-        # 放在锁内会把持有者锁的 UI 快照/持久化一起拖住。
         with self._lock:
             old = self._tasks.get(url)
-            occupied = old is not None and old.info.status in (
-                TaskStatus.DOWNLOADING, TaskStatus.PAUSED, TaskStatus.WAITING)
-        if occupied:
-            raise ValueError("该URL已在下载列表中")
-        info = build_info(url, save_dir or self.save_dir,
-                          thread_count or self.default_thread_count)
-        if old is not None:
-            # 已结束(完成/取消/错误)的历史任务让位重下；
-            # 放在 build_info 之后：探测失败时旧条目不至于被误删
-            self.cancel(url)
-        task = DownloadTask(info, self.limiter)
-        task._on_done = self._done_callback
-        with self._lock:
-            # 探测期间同一 URL 可能被重复添加（批量粘贴并发），这里做最终判定
-            if url in self._tasks:
+            if old is not None and old.info.status in (
+                    TaskStatus.DOWNLOADING, TaskStatus.PAUSED, TaskStatus.WAITING):
                 raise ValueError("该URL已在下载列表中")
-            self._tasks[url] = task
-            self._order.append(url)
+
+        # 在 self._lock 内同时检查磁盘成品/.parts、_tasks 占用与正在探测的预留集合，
+        # 并立刻把选中路径放进 _reserved_paths —— 两个并发同名任务不会拿到同一 save_path。
+        # old 的路径也算占用，保证新旧任务路径绝不重叠，旧任务清理不会误删新任务分片。
+        reserved_key = ""
+        save_dir_abs = os.path.abspath(save_dir or self.save_dir)
+
+        def reserve(save_dir_arg: str, filename: str) -> str:
+            nonlocal reserved_key
+            d = os.path.abspath(save_dir_arg)
+            with self._lock:
+                def is_taken(p: str) -> bool:
+                    k = path_key(p)
+                    if k in self._reserved_paths:
+                        return True
+                    return any(path_key(t.info.save_path) == k
+                               for t in self._tasks.values())
+                target = unique_path(d, filename, is_taken=is_taken)
+                reserved_key = path_key(target)
+                self._reserved_paths.add(reserved_key)
+                return target
+
+        task = None
+        try:
+            info = build_info(url, save_dir_abs,
+                              thread_count or self.default_thread_count,
+                              reserve_path=reserve)
+            task = DownloadTask(info, self.limiter)
+            task._on_done = self._done_callback
+            with self._lock:
+                # 锁内按对象身份移除旧任务：若探测期间别的线程已替换/新增了该 URL，
+                # 绝不误杀那个新任务。
+                cur = self._tasks.get(url)
+                if cur is not None and (
+                        cur is not old
+                        or cur.info.status in (TaskStatus.DOWNLOADING,
+                                              TaskStatus.PAUSED, TaskStatus.WAITING)):
+                    raise ValueError("该URL已在下载列表中")
+                if old is not None and self._tasks.get(url) is old:
+                    self._tasks.pop(url, None)
+                    if url in self._order:
+                        self._order.remove(url)
+                self._tasks[url] = task
+                if url not in self._order:
+                    self._order.append(url)
+        finally:
+            with self._lock:
+                if reserved_key:
+                    self._reserved_paths.discard(reserved_key)
+        # 锁外清理旧任务（join 线程），再启动新任务；两者路径互不相同
+        if old is not None:
+            old.cancel()
         logger.info("创建下载任务: %s 大小=%s 线程=%s 断点续传=%s",
-                    info.file_name, info.total_size, info.thread_count, info.support_range)
+                    task.info.file_name, task.info.total_size,
+                    task.info.thread_count, task.info.support_range)
         task.start()
         self.save_state()
         return task
@@ -134,7 +171,32 @@ class DownloadManager:
         self.save_dir = self.settings.get("save_dir") or config.DEFAULT_SETTINGS["save_dir"]
         self.default_thread_count = self.settings.get("thread_count", 8)
         self.limiter.set_rate(self.settings.get("speed_limit", 0) or 0)
+        with self._save_lock:
+            self._last_state_digest = None
         return self.settings
+
+    def reset_session(self):
+        """清空当前内存任务列表与停止标记并重启监控线程（用于切换数据目录后）。
+
+        调用前应已执行 shutdown() 把旧任务保存到旧目录；本方法只重置内存状态并
+        从新数据目录重新加载，避免新旧目录任务混流写到同一个 tasks.json。
+        """
+        self._stop.set()
+        mon = self._monitor
+        if mon.is_alive() and mon is not threading.current_thread():
+            mon.join(timeout=3.0)
+        with self._lock:
+            self._tasks = {}
+            self._order = []
+            self._reserved_paths = set()
+        with self._save_lock:
+            self._last_state_digest = None
+        self.reload_settings()
+        self._stop = threading.Event()
+        self._monitor = threading.Thread(target=self._monitor_loop, daemon=True,
+                                         name="dl-monitor")
+        self._monitor.start()
+        self.load_state()
 
     def set_on_task_done(self, cb):
         self._on_task_done = cb
@@ -177,32 +239,28 @@ class DownloadManager:
             if t.info.status in ACTIVE_STATUSES:
                 t.info.status = TaskStatus.PAUSED
         self.save_state()
+        if self._monitor.is_alive() and self._monitor is not threading.current_thread():
+            self._monitor.join(timeout=3.0)
 
     # ---------- 持久化 ----------
 
     def save_state(self):
-        """原子写任务列表。
+        """原子写任务列表：快照、摘要比较、落盘与摘要更新全部在 _save_lock 内完成。
 
-        监控线程每秒调一次，而 _done_callback / 行操作也会调，多个线程会
-        同时往同一个 .tmp 文件写 —— 在 Windows 上会撞出Permission denied，
-        且 os.replace 可能把写了一半的内容换上去。故用独立的写锁串行化，
-        并让临时文件名带上线程 id 兜底。
-
-        监控线程每秒都在跑，但绝大多数"写入内容"与上一秒完全相同（进度没
-        变化）。这里先比较上次落盘内容的摘要，没变化就直接跳过整文件重写，
-        把每秒的 IO 从"全量 dump+落盘"降为"一次内存 hash"，大幅减少磁盘写。
+        此前快照在 _save_lock 外生成，线程 A 拿旧快照后可能被线程 B 抢先落盘新快照，
+        随后 A 又把旧快照覆盖回去（状态回退）。锁内快照保证后拿到的写者一定是最新状态。
+        临时文件名带线程 id，避免与其它写者撞同一 .tmp。
         """
-        digest = None
         try:
-            with self._lock:
-                data = [t.info.to_dict() for t in self.tasks()]
-            payload = json.dumps(data, ensure_ascii=False, indent=1)
-            digest = hashlib.md5(payload.encode("utf-8")).hexdigest()
-            if digest == self._last_state_digest:
-                return   # 内容无变化，跳过落盘
             with self._save_lock:
+                with self._lock:
+                    data = [t.info.to_dict() for t in self.tasks()]
+                payload = json.dumps(data, ensure_ascii=False, indent=1)
+                digest = hashlib.md5(payload.encode("utf-8")).hexdigest()
+                if digest == self._last_state_digest:
+                    return   # 内容无变化，跳过落盘
                 state_file = config.STATE_FILE
-                os.makedirs(os.path.dirname(state_file), exist_ok=True)
+                os.makedirs(os.path.dirname(state_file) or ".", exist_ok=True)
                 tmp = f"{state_file}.{os.getpid()}.{threading.get_ident()}.tmp"
                 try:
                     with open(tmp, "w", encoding="utf-8") as f:
@@ -211,11 +269,13 @@ class DownloadManager:
                 except OSError:
                     _silent_remove(tmp)
                     raise
-            self._last_state_digest = digest
+                self._last_state_digest = digest
         except OSError as e:
             logger.warning("保存任务列表失败: %s", e)
 
     def load_state(self):
+        with self._save_lock:
+            self._last_state_digest = None
         state_file = config.STATE_FILE
         if not os.path.isfile(state_file):
             return

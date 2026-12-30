@@ -2,10 +2,9 @@
 import logging
 import os
 import re
-import shutil
-import socket
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import requests
@@ -14,6 +13,20 @@ from .info import DownloadInfo, TaskStatus
 from .util import SpeedLimiter, parts_dir, remove_dir
 
 logger = logging.getLogger("downloader")
+
+def _silent_remove_file(path: str):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _parse_int_header(value) -> int:
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return -1
+
 
 MAX_RETRIES = 5
 CHUNK_SIZE = 64 * 1024
@@ -24,14 +37,26 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
 
+class IntegrityError(Exception):
+    """服务器响应与分片协议约定不符（偏移/范围/长度错误），重试无意义，立即失败"""
+
+
+class _MergeCancelled(Exception):
+    """合并过程中收到取消请求"""
+
+
 def _parse_content_range(value: str) -> tuple | None:
-    """解析 'bytes 100-999/1234' → (start, total)；total 未知（*）为 -1；失败 None"""
+    """解析 'bytes 100-999/1234' → (start, end, total)；total 未知(*)为 -1；失败 None"""
     if not value:
         return None
-    m = re.match(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", value.strip(), re.IGNORECASE)
+    m = re.fullmatch(r"bytes\s+(\d+)-(\d+)/(\d+|\*)", value.strip(), re.IGNORECASE)
     if not m:
         return None
-    return (int(m.group(1)), -1 if m.group(3) == "*" else int(m.group(3)))
+    start, end = int(m.group(1)), int(m.group(2))
+    total = -1 if m.group(3) == "*" else int(m.group(3))
+    if end < start or (total > 0 and end >= total):
+        return None
+    return (start, end, total)
 
 
 @dataclass
@@ -62,7 +87,7 @@ class Chunk:
 
     def is_done(self) -> bool:
         ln = self.length
-        return ln >= 0 and self.done_bytes() >= ln
+        return ln >= 0 and self.done_bytes() == ln
 
 
 def split_ranges(total: int, n: int) -> list[tuple[int, int]]:
@@ -135,8 +160,9 @@ class DownloadTask:
         self._merge_requested = threading.Event()
         self._superseded = threading.Event()   # 检测到服务器忽略 Range，其余分片线程退出
         self._single_owner = -1                # 接管整文件下载的线程 ident
-        self._retries = 0                  # 当前分片的连续无进展重试次数（持锁读写）
-        self._on_done = None        # 回调（UI/管理器注入）
+        self._retries = 0                  # 各分片最大连续无进展重试次数（持锁读写）
+        self._chunk_retries: dict[int, int] = {}
+        self._on_done: Callable[[str], None] | None = None   # 回调（UI/管理器注入）
         # 在途HTTP 响应：暂停/取消时主动 close，让阻塞在 socket 读上的线程
         # 立刻醒来。否则只能等 requests 的读超时（READ_TIMEOUT 秒）才退出，
         # 而 _stop_threads 是同步等待的 —— 这会让 UI 冻结十几秒。
@@ -264,6 +290,8 @@ class DownloadTask:
             self._paused.set()
             self._failed = False
             self.error_msg = ""
+            self._retries = 0
+            self._chunk_retries = {}
             self._superseded.clear()
             self._single_owner = -1
             if not self._chunks:
@@ -295,7 +323,8 @@ class DownloadTask:
             logger.warning("pause() 超时：%s 个分片线程仍在运行", len(self._live_threads()))
 
     def resume(self):
-        if self.info.status != TaskStatus.PAUSED:
+        """继续下载：支持手动暂停与 ERROR 断点续传（保留已下载分片）"""
+        if self.info.status not in (TaskStatus.PAUSED, TaskStatus.ERROR):
             return
         self.start()
 
@@ -351,11 +380,9 @@ class DownloadTask:
         # 目录残留由 shutdown() 兜底清理。
         if stopped:
             remove_dir(parts_dir(self.info.save_path))
+            _silent_remove_file(self.info.save_path + ".merging")
             if self.info.status != TaskStatus.COMPLETED:
-                try:
-                    os.remove(self.info.save_path)   # 合并中途失败的残留文件
-                except OSError:
-                    pass
+                _silent_remove_file(self.info.save_path)
         else:
             logger.warning("cancel() 超时：%s 个分片线程仍在运行，延后清理临时文件",
                            len(self._live_threads()))
@@ -454,6 +481,12 @@ class DownloadTask:
                 if self._wait_flags():
                     return
                 cur = chunk.done_bytes()
+                if chunk.length >= 0 and cur > chunk.length:
+                    # 旧版本溢出或手工动过 .part 导致的超长分片：截回预期长度再续传
+                    with chunk.write_lock:
+                        with open(chunk.path, "r+b") as tf:
+                            tf.truncate(chunk.length)
+                    cur = chunk.length
                 if chunk.is_done():
                     self._mark_done(chunk)
                     return
@@ -475,23 +508,33 @@ class DownloadTask:
                                     return
                                 continue
                             if r.status_code == 206:
-                                # 续传前校验 Content-Range 与本地记录一致，
-                                # 防止远端文件已变更（大小/偏移不同）导致新旧内容错位拼接
+                                # 206 必须带合法 Content-Range 且精确匹配本次请求区间。
+                                # 缺头/畸形/偏移不符都说明响应体不能从 cur 处直接追加。
                                 cr = _parse_content_range(r.headers.get("Content-Range"))
-                                if cr is not None:
-                                    cstart, ctotal = cr
-                                    if cstart != chunk.start + cur or (
-                                            ctotal > 0 and self.info.total_size > 0
-                                            and ctotal != self.info.total_size):
-                                        self._fail("远端文件已变化（Content-Range 与本地记录不符），"
-                                                   "请移除任务后重新添加")
-                                        return
+                                expected_start = chunk.start + cur if range_ok else 0
+                                if cr is None:
+                                    raise IntegrityError(
+                                        "服务器返回 206 但缺少有效的 Content-Range，已中止以防错位写入")
+                                cstart, cend, ctotal = cr
+                                if (cstart != expected_start
+                                        or (range_ok and cend != chunk.end)
+                                        or (ctotal > 0 and self.info.total_size > 0
+                                            and ctotal != self.info.total_size)):
+                                    raise IntegrityError(
+                                        f"服务器 Content-Range 与分片不符（{cstart}-{cend}/{ctotal}，"
+                                        f"期望起点 {expected_start}），远端文件可能已变化，"
+                                        "请从头重下")
                             if r.status_code not in (200, 206):
                                 raise requests.HTTPError(f"HTTP {r.status_code}",
                                                          response=r)
                             mode = "wb" if cur == 0 or not range_ok else "ab"
                             if mode == "wb" and cur > 0:
                                 cur = 0  # 不支持续传则重写
+                            expected_len = (chunk.length - cur) if chunk.length >= 0 else -1
+                            clen = _parse_int_header(r.headers.get("Content-Length"))
+                            if expected_len >= 0 and clen >= 0 and clen != expected_len:
+                                raise IntegrityError(
+                                    f"服务器响应长度 {clen} 与分片剩余长度 {expected_len} 不符")
                             # 分片级写锁：正常情况下同一分片只有一个线程在写，
                             # 这是防止"上一轮线程未退出 + 新一轮线程启动"造成
                             # 双写交错损坏文件的最后一道防线。
@@ -503,17 +546,27 @@ class DownloadTask:
                                     chunk.written = cur
                                     chunk._last_written = cur
                                     chunk.speed = 0.0
+                                    received = 0
                                     for block in r.iter_content(CHUNK_SIZE):
                                         if self._wait_flags():
                                             fh.flush()
                                             return
+                                        if expected_len >= 0 and \
+                                                received + len(block) > expected_len:
+                                            raise IntegrityError(
+                                                "服务器返回字节数超出分片剩余长度，已拒收")
                                         self.limiter.consume(len(block))
                                         fh.write(block)
+                                        received += len(block)
                                         chunk.written += len(block)
                                         if self._cancelled.is_set():
                                             return
                     finally:
                         self._untrack_response(r)
+                except IntegrityError as e:
+                    if not self._cancelled.is_set() and self._paused.is_set():
+                        self._fail(str(e))
+                    return
                 except (requests.RequestException, OSError) as e:
                     if self._cancelled.is_set() or not self._paused.is_set():
                         return
@@ -530,10 +583,11 @@ class DownloadTask:
                         return
                     if chunk.written > before:
                         retries = 0      # 本次连接有实际进展，只统计连续无进展的失败
-                        self._set_retries(0, "")
+                        self._set_retries(0, "", cid=chunk.cid)
                     else:
                         retries += 1
-                        self._set_retries(retries, f"{type(e).__name__}: {e}")
+                        self._set_retries(retries, f"{type(e).__name__}: {e}",
+                                          cid=chunk.cid)
                     self._backoff(min(2 ** retries, 30))
                     continue
 
@@ -546,11 +600,13 @@ class DownloadTask:
                     self._mark_done(chunk)
                     return
                 if chunk.is_done():
+                    self._set_retries(0, "", cid=chunk.cid)
                     self._mark_done(chunk)
                     return
                 retries = 0 if chunk.written > before else retries + 1
                 self._set_retries(retries,
-                                  f"连接中断，已重连重试（{retries}/{MAX_RETRIES}）")
+                                  f"连接中断，已重连重试（{retries}/{MAX_RETRIES}）",
+                                  cid=chunk.cid)
                 self._backoff(min(2 ** retries, 30))
 
             if not self._cancelled.is_set() and self._paused.is_set():
@@ -558,17 +614,16 @@ class DownloadTask:
         finally:
             sess.close()
 
-    def _set_retries(self, n: int, msg: str):
-        """线程安全记录重试状态；n 归零时同时清掉提示信息。
-
-        此处 error_msg 只在重试等待期间有意义（snapshot 的 retrying 标记），
-        归零清空避免上一轮的"第 N 次重试"残留到任务完成后。
-        """
+    def _set_retries(self, n: int, msg: str, cid: int | None = None):
+        """线程安全记录各分片重试状态（互不覆盖），全部归零才清重试提示。"""
         with self._lock:
-            self._retries = n
+            if cid is not None:
+                self._chunk_retries[cid] = n
+            self._retries = max(self._chunk_retries.values(), default=0) \
+                if cid is not None else n
             if msg:
                 self.error_msg = msg
-            elif n == 0:
+            elif self._retries == 0:
                 self.error_msg = ""
 
     def _convert_single(self, chunk: Chunk) -> bool:
@@ -620,28 +675,36 @@ class DownloadTask:
             self._finalize()
 
     def _fail(self, msg: str):
-        self.error_msg = msg
-        self._paused.set()
+        """标记失败并立即停掉其余分片线程，保留已下载分片供「继续」断点续传。"""
         with self._lock:
-            if self.info.status == TaskStatus.DOWNLOADING:
-                self.info.status = TaskStatus.ERROR
+            if self.info.status != TaskStatus.DOWNLOADING:
+                return
+            self.error_msg = msg
+            self.info.status = TaskStatus.ERROR
+            self._paused.clear()   # _wait_flags() 立即为真，所有分片线程停止写入与重试
+        logger.warning("下载任务失败（保留分片可继续）: %s - %s", self.info.file_name, msg)
+        self._abort_responses()
 
     # ---------- 合并 ----------
 
     def _finalize(self):
-        """合并分片到最终文件。可被多个路径触发，用 _merge_lock 保证只跑一次。"""
+        """先合并到 target.merging，校验通过后原子改名为 target。
+
+        用 _merge_lock 串行化；合并循环检查取消标志；持锁确认状态后才置 COMPLETED，
+        避免 cancel() 与合并并发时被 COMPLETED 覆盖或留下半成品成品文件。
+        """
         with self._lock:
-            if self._merging:
+            if self._merging or self._cancelled.is_set() \
+                    or self.info.status in (TaskStatus.CANCELLED, TaskStatus.ERROR):
                 return
             self._merging = True
         target = self.info.save_path
+        merging_path = target + ".merging"
         try:
             with self._merge_lock:
+                if self._cancelled.is_set():
+                    raise _MergeCancelled()
                 if len(self._chunks) == 1 and self._chunks[0].length < 0:
-                    # 未知大小时单线程流式下载（未走分片合并路径）。
-                    # 此时 total_size 已在 _run_chunk 里更新为实际字节数，
-                    # 这里补一道完整性校验：文件缺失或字节数不符都不静默产出损坏文件，
-                    # 与下方多分片分支的大小校验对齐。
                     path = self._chunks[0].path
                     if not os.path.exists(path):
                         raise OSError("下载文件缺失，已放弃合并")
@@ -650,38 +713,50 @@ class DownloadTask:
                         raise OSError(
                             f"下载文件大小不符（{actual}/"
                             f"{self.info.total_size}），已放弃合并")
-                    os.replace(path, target)
-                    remove_dir(parts_dir(target))
+                    os.replace(path, merging_path)
                 else:
                     total_written = 0
-                    with open(target, "wb") as out:
+                    with open(merging_path, "wb") as out:
                         for c in sorted(self._chunks, key=lambda x: x.cid):
-                            # length<=0 的分片本就不该存在（split_ranges 已裁掉），
-                            # 这里再挡一层：缺失文件跳过而不是让整个合并失败
+                            if self._cancelled.is_set():
+                                raise _MergeCancelled()
                             if c.length == 0 or not os.path.exists(c.path):
                                 logger.warning("合并时跳过分片 %s（文件缺失）", c.cid)
                                 continue
                             if c.length > 0 and os.path.getsize(c.path) != c.length:
-                                # 分片字节数与预期不符（如传输层被压缩/远端文件变更），
-                                # 合并只会产出损坏文件，宁可报错也不静默损坏
                                 raise OSError(
                                     f"分片 {c.cid} 大小不符（{os.path.getsize(c.path)}"
                                     f"/{c.length}），已放弃合并")
                             with open(c.path, "rb") as f:
-                                shutil.copyfileobj(f, out, 1024 * 1024)
+                                while True:
+                                    block = f.read(1024 * 1024)
+                                    if not block:
+                                        break
+                                    if self._cancelled.is_set():
+                                        raise _MergeCancelled()
+                                    out.write(block)
                             total_written += c.length
                     if self.info.total_size > 0 and total_written != self.info.total_size:
                         raise OSError(
                             f"合并总量 {total_written} 与文件大小 {self.info.total_size} 不符")
-                    remove_dir(parts_dir(target))
             with self._lock:
+                if self._cancelled.is_set() or self.info.status in (
+                        TaskStatus.CANCELLED, TaskStatus.ERROR):
+                    _silent_remove_file(merging_path)
+                    return
+                os.replace(merging_path, target)
                 self.info.status = TaskStatus.COMPLETED
+            remove_dir(parts_dir(target))
             self.info.total_size = max(self.info.total_size, self._target_size())
             self.speed = 0.0
             cb = self._on_done
             if cb:
                 threading.Thread(target=cb, args=(self.info.save_path,), daemon=True).start()
+        except _MergeCancelled:
+            _silent_remove_file(merging_path)
+            logger.info("合并已因取消中止: %s", self.info.file_name)
         except OSError as e:
+            _silent_remove_file(merging_path)
             self._fail(f"合并文件失败: {e}")
         finally:
             with self._lock:

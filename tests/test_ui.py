@@ -2,35 +2,23 @@
 不发起真实网络下载，用本地 Range 服务器跑一个真实任务验证数据链路。"""
 import os
 import sys
-import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PyQt5.QtWidgets import QApplication
 from PyQt5.QtGui import QPixmap
+from PyQt5.QtWidgets import QApplication
+from test_core import serve
 
-from downloader import config
-
-from downloader.info import TaskStatus
-from downloader.ui import MainWindow, ThreadSpeedWidget, ThreadDetailDialog
-from downloader.util import SpeedLimiter, format_speed
-from test_core import serve, wait
+from downloader.ui import MainWindow, ThreadDetailDialog, ThreadSpeedWidget
+from downloader.util import format_speed
 
 
 @pytest.fixture(scope="session")
 def app():
-    # 目录隔离必须在测试运行时（而非 import 时）做：pytest 先收集全部模块
-    # 再运行，其他文件的 import/测试会在期间改写全局 DATA_DIR 并写入任务数据
-    config.apply_data_dir(tempfile.mkdtemp(prefix="dlui_"), remember=False)
-    os.environ["DOWNLOADS_TOOL_DATA"] = config.DATA_DIR
-    # apply_data_dir 会把旧目录的历史任务迁移过来，清空以保证隔离
-    for _f in ("tasks.json", "settings.json"):
-        _p = os.path.join(config.DATA_DIR, _f)
-        if os.path.isfile(_p):
-            os.remove(_p)
+    # 数据目录隔离由 conftest.py 每用例自动完成；这里只提供离屏 QApplication
     return QApplication.instance() or QApplication([])
 
 
@@ -58,14 +46,14 @@ def test_widgets_draw(app):
     print("PASS test_widgets_draw")
 
 
-def test_window_refresh(app):
+def test_window_refresh(app, tmp_path):
     srv, port = serve()
     win = MainWindow()
     win.resize(1180, 640)
     win.show()
     app.processEvents()
 
-    out = tempfile.mkdtemp(prefix="dluiout_")
+    out = str(tmp_path / "out")
     win.dir_edit.setText(out)
     url = f"http://127.0.0.1:{port}/blob"
     win.mgr.set_speed_limit(64 * 1024)       # 限速，让下载持续足够久以便采样

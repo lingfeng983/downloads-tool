@@ -3,7 +3,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
-from urllib.parse import urlparse, unquote
+from urllib.parse import unquote, urlparse
 
 import requests
 
@@ -126,10 +126,16 @@ def _to_int(v, default: int = -1) -> int:
         return default
 
 
-def build_info(url: str, save_dir: str, thread_count: int) -> DownloadInfo:
-    """探测并创建 DownloadInfo，校验磁盘空间"""
+def build_info(url: str, save_dir: str, thread_count: int,
+               reserve_path=None) -> DownloadInfo:
+    """探测并创建 DownloadInfo，校验磁盘空间。
+
+    reserve_path(save_dir, file_name) -> str：由调用方在自身锁内原子分配并
+    预留目标路径，避免并发添加同名文件时同时选中同一个 save_path。
+    """
     fi = probe(url)
-    target = unique_path(save_dir, fi.file_name)
+    target = (reserve_path(save_dir, fi.file_name) if reserve_path
+              else unique_path(save_dir, fi.file_name))
     if fi.file_size > 0:
         # 下载期间 .parts 分片与最终文件同时占用空间（合并阶段是峰值），
         # 只查 1 份会在合并时写满磁盘。
