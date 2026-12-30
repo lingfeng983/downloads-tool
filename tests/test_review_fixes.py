@@ -919,6 +919,60 @@ def test_github_release_404_only_and_upload_before_delete(tmp_path, monkeypatch)
     assert not [e for e in events if e[0] == "DELETE"], "上传失败不应删除线上旧资产"
 
 
+def test_gitee_release_null_body_and_create_flow(tmp_path, monkeypatch):
+    import io
+    import sys
+
+    import release_publish as rp
+
+    # 真实 Gitee 对不存在的发行版返回 HTTP 200 + "null"
+    class FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(rp.urllib.request, "urlopen",
+                        lambda req, timeout=None: FakeResp(b"null"))
+    monkeypatch.setattr(rp, "token", lambda: "tok")
+    assert rp.request("https://gitee.com/api/v5/x") is None
+    assert rp.get_release("v3.3.4") is None
+
+    monkeypatch.setattr(rp, "request", lambda *a, **k: {})
+    assert rp.get_release("v3.3.4") is None
+    monkeypatch.setattr(rp, "request", lambda *a, **k: [{"id": 1}])
+    assert rp.get_release("v3.3.4") is None
+    monkeypatch.setattr(rp, "request", lambda *a, **k: {"id": 88})
+    assert rp.get_release("v3.3.4") == {"id": 88}
+
+    # main 完整流程：get_release 返回 None -> POST 创建 -> 上传附件
+    monkeypatch.setattr(rp, "request", lambda *a, **k: None)
+    monkeypatch.setattr(rp, "get_release", lambda tag: None)
+    port = tmp_path / "多线程下载工具.exe"
+    port.write_bytes(b"exe-content")
+    monkeypatch.setattr(rp, "PORTABLE_EXE", str(port))
+    monkeypatch.setattr(rp, "INSTALLER_EXE", str(tmp_path / "无安装包.exe"))
+    calls = []
+
+    def fake_req(url, params=None, **kw):
+        calls.append((url, params))
+        return {"id": 99}
+
+    monkeypatch.setattr(rp, "request", fake_req)
+    uploaded = []
+    monkeypatch.setattr(rp, "upload_attachment", lambda rid, e: uploaded.append((rid, e)))
+    tfile = tmp_path / "t.txt"
+    bfile = tmp_path / "b.txt"
+    tfile.write_text("标题", encoding="utf-8")
+    bfile.write_text("正文", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["release_publish.py", "v3.3.4", str(tfile), str(bfile)])
+    rp.main()
+    assert len(calls) == 1 and calls[0][1]["tag_name"] == "v3.3.4"
+    assert "SHA256:" in calls[0][1]["body"]
+    assert uploaded == [(99, str(port))]
+
+
 def test_release_files_consistency_and_version_single_source():
     import downloader
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

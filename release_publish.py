@@ -54,7 +54,8 @@ def get_release(tag):
     url = f"{API}/repos/{OWNER}/{REPO}/releases/tags/{urllib.parse.quote(tag)}"
     try:
         d = request(url)
-        return d if "id" in d else None
+        # Gitee 对不存在的 tag 发行版会返回 HTTP 200 + 正文 "null"（而非 404）
+        return d if isinstance(d, dict) and "id" in d else None
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return None
@@ -82,7 +83,7 @@ def upload_attachment(rid, exe):
         data=payload, content_type=f"multipart/form-data; boundary={bid}", timeout=600)
     if int(resp.get("size") or -1) != len(data) or not resp.get("id"):
         raise RuntimeError(f"附件 {fname} 上传核验失败: {resp.get('size')} != {len(data)}")
-    for att in request(f"{API}/repos/{OWNER}/{REPO}/releases/{rid}/attach_files"):
+    for att in (request(f"{API}/repos/{OWNER}/{REPO}/releases/{rid}/attach_files") or []):
         if att.get("name") == fname and att.get("id") != resp["id"]:
             request(
                 f"{API}/repos/{OWNER}/{REPO}/releases/{rid}/attach_files/{att['id']}"
@@ -144,7 +145,9 @@ def main():
             "name": name, "body": body,
         }, method="PATCH")
         action = "updated"
-    rid = rel.get("id")
+    if not isinstance(rel, dict) or not rel.get("id"):
+        raise RuntimeError(f"创建/更新 Gitee 发行版失败，未返回有效 id: {rel!r}")
+    rid = rel["id"]
     print(f"{action} release id={rid} tag={tag}")
     for e in exes:
         upload_attachment(rid, e)
