@@ -745,8 +745,10 @@ class DownloadTask:
                     _silent_remove_file(merging_path)
                     return
                 os.replace(merging_path, target)
+                # 先清理 .parts 再置 COMPLETED：外部轮询到 COMPLETED 时收尾必须已完成，
+                # 否则高并发下会出现「已完成但 .parts 还在」的竞态窗口。
+                remove_dir(parts_dir(target))
                 self.info.status = TaskStatus.COMPLETED
-            remove_dir(parts_dir(target))
             self.info.total_size = max(self.info.total_size, self._target_size())
             self.speed = 0.0
             cb = self._on_done

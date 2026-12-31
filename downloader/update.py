@@ -245,14 +245,20 @@ def is_frozen_exe() -> bool:
 def _run_detached(cmd: list):
     kwargs: dict[str, Any]
     if sys.platform == "win32":
-        # CREATE_NO_WINDOW 让 cmd /c 不再弹黑窗——否则升级时屏幕上会冒出
-        # 一个命令行窗口闪现，用户侧观感是"弹窗卡死更新"。
-        # 搭配 DETACHED_PROCESS 让替换脚本不随旧进程退出而被回收。
-        DETACHED_PROCESS = 0x00000008
+        # 不能用 DETACHED_PROCESS / CREATE_NO_WINDOW：cmd 处于「无控制台」状态时，
+        # 批处理里每次拉起 ping.exe 等外部命令，Windows 都会给它单独新建一个可见
+        # 终端窗口（Win11 默认终端为 Windows Terminal 时，每次重试都弹一个
+        # 「ping 127.0.0.1」窗口，用户看到屏幕一直被刷新）。
+        # 正确做法：CREATE_NEW_CONSOLE 给 cmd 独立控制台 + STARTF_USESHOWWINDOW/SW_HIDE
+        # 把它藏起来——子进程直接继承这个隐藏控制台，不再新建任何可见窗口；
+        # CREATE_NEW_PROCESS_GROUP 隔离 Ctrl 事件，旧进程退出不影响替换脚本继续运行。
+        CREATE_NEW_CONSOLE = 0x00000010
         CREATE_NEW_PROCESS_GROUP = 0x00000200
-        CREATE_NO_WINDOW = 0x08000000
-        kwargs = {"creationflags": (DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-                                    | CREATE_NO_WINDOW),
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 0  # SW_HIDE
+        kwargs = {"creationflags": (CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP),
+                  "startupinfo": si,
                   "close_fds": True}
     else:
         kwargs = {"start_new_session": True, "close_fds": True}
@@ -276,6 +282,7 @@ def write_restart_script(new_exe: str, target_exe: str, max_tries: int = 20,
 
     失败保护（旧版退出但未能替换时绝不静默丢更新）：
     - 用 ping 而非反复拉起 PowerShell 做间隔等待（秒级且不卡 24 秒）；
+      ping 必须经由 _run_detached 的「隐藏独立控制台」运行，子进程继承该控制台才不弹窗；
     - 只有 `target_exe.new` 也写入成功且大小一致才允许删除新包，否则完整保留新包；
     - 把结果写入状态文件（下次启动弹窗告知用户），并按需重启旧版程序。
     """

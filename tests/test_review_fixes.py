@@ -591,6 +591,93 @@ def test_is_installer_managed_and_apply_uses_installer(tmp_path, monkeypatch):
     assert calls == [(str(pkg), "/NORESTART /CLOSEAPPLICATIONS")]
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 控制台窗口行为验证")
+def test_run_detached_no_visible_ping_window_after_parent_exit(tmp_path):
+    """父进程发起替换后立刻退出（模拟升级关窗），批处理经历多轮 ping 等待也不得弹窗。
+
+    根因回归：DETACHED_PROCESS / CREATE_NO_WINDOW 下 cmd 没有控制台，ping.exe
+    每次都会分配新的 Windows Terminal + 伪控制台窗口（这些窗口异步延迟变可见，
+    即使用户看到升级时不断刷出「ping 127.0.0.1」窗口）。
+    """
+    import ctypes
+    import time
+    from ctypes import wintypes
+
+    import downloader.update as up
+
+    marker = tmp_path / "finished.txt"
+    bat = tmp_path / "run_ping.bat"
+    bat.write_text(
+        "@echo off\r\n"
+        "for %%i in (1 2 3) do (\r\n"
+        "  ping -n 2 127.0.0.1 >nul 2>nul\r\n"
+        ")\r\n"
+        f'echo ok>"{marker}"\r\n',
+        encoding="mbcs")
+
+    user32 = ctypes.windll.user32
+    user32.EnumWindows.argtypes = [
+        ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM),
+        wintypes.LPARAM]
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.GetClassNameW.argtypes = [wintypes.HWND, ctypes.c_wchar_p, ctypes.c_int]
+    CONSOLE_CLASSES = ("ConsoleWindowClass", "CASCADIA_HOSTING_WINDOW_CLASS",
+                       "PseudoConsoleWindow")
+
+    def console_windows():
+        out = {}
+        cb_t = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+        def cb(hwnd, lp):
+            cls = ctypes.create_unicode_buffer(256)
+            user32.GetClassNameW(hwnd, cls, 256)
+            if cls.value in CONSOLE_CLASSES:
+                out[int(hwnd)] = (cls.value, bool(user32.IsWindowVisible(hwnd)))
+            return True
+
+        user32.EnumWindows(cb_t(cb), 0)
+        return out
+
+    before = set(console_windows())
+    root = os.path.dirname(os.path.dirname(os.path.abspath(up.__file__)))
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    launcher_exe = pyw if os.path.isfile(pyw) else sys.executable
+    code = (
+        "import os, sys; sys.path.insert(0, sys.argv[1]); "
+        "from downloader.update import _run_detached; "
+        "_run_detached(['cmd.exe', '/c', sys.argv[2]]); os._exit(0)"
+    )
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    # 模拟打包 GUI 程序（自身无控制台）：launcher 以 DETACHED_PROCESS 启动并立即退出
+    launcher = subprocess.Popen([launcher_exe, "-c", code, root, str(bat)],
+                                env=env, creationflags=0x00000008 | 0x00000200)
+    launcher.wait(timeout=15)
+
+    new_wins = {}
+    deadline = time.time() + 20
+    while time.time() < deadline and not marker.exists():
+        for h, info in console_windows().items():
+            if h not in before:
+                new_wins[h] = info
+        time.sleep(0.03)
+    # Windows Terminal 窗口异步初始化较晚，marker 完成后继续观察 2.5s 再统一判可见性
+    settle_deadline = time.time() + 2.5
+    while time.time() < settle_deadline:
+        for h, info in console_windows().items():
+            if h not in before:
+                new_wins[h] = info
+        time.sleep(0.05)
+    current = console_windows()
+
+    assert marker.exists(), "父进程退出后替换脚本未继续执行完成"
+    unexpected = []
+    for h, (cls, seen_visible) in new_wins.items():
+        vis_now = current.get(h, (cls, False))[1]
+        if cls != "ConsoleWindowClass" or seen_visible or vis_now:
+            unexpected.append((cls, seen_visible or vis_now))
+    assert not unexpected, f"升级脚本执行期间弹出了新的终端/可见控制台窗口: {unexpected}"
+
+
 def test_select_update_package_modes(tmp_path, monkeypatch):
     info = {"download_url": "u_port", "file_name": "tool.exe", "sha256": "a" * 64,
             "installer_download_url": "u_inst", "installer_file_name": "setup.exe",

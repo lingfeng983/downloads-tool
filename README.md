@@ -64,7 +64,7 @@ ISCC //DAppVersion=$(python -c "import downloader;print(downloader.__version__)"
 ```bash
 # 版本唯一来源是 downloader/__init__.py 的 __version__（发新版先改它并同步 version.txt）
 ./release.sh                    # tag 自动取 v<__version__>
-./release.sh v3.3.4 标题        # 显式指定 tag 时也必须等于 v<__version__>，否则拒绝发版
+./release.sh v3.3.5 标题        # 显式指定 tag 时也必须等于 v<__version__>，否则拒绝发版
 ```
 
 脚本依次完成：打包 exe → （检测到 Inno Setup 时）构建安装包 → 推送 tag → 创建/更新发行版 → 上传 exe 附件（免安装版 + 安装包，同名旧附件自动替换，可重复执行）→ GitHub 同步发布。需先配置令牌：GitHub 走 Windows 凭证管理器的 `git:https://github.com` 条目（git push 用同一凭证）；Gitee 个人访问令牌（勾选 projects 权限）经环境变量 `GITEE_TOKEN` 或仓库根目录 `.gitee_token` 文件（已 gitignore）。中文标题/正文经 UTF-8 文件直传 API 绕开控制台 GBK 转码乱码；GitHub 资产名仅限 ASCII，自动转写为 `DownloadsTool-<tag>.exe` / `DownloadsTool-Setup-<tag>.exe`。应用内在线更新只认 GitHub 发行版。
